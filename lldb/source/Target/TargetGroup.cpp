@@ -10,17 +10,25 @@
 #include "lldb/Core/Debugger.h"
 #include "lldb/Host/ProcessRunLock.h"
 #include "lldb/Target/Process.h"
+#include "lldb/Target/StopInfo.h"
 #include "lldb/Target/Target.h"
 #include "lldb/Target/TargetGroupList.h"
 #include "lldb/Target/TargetList.h"
+#include "lldb/Target/Thread.h"
 #include "lldb/Target/ThreadList.h"
+#include "lldb/Target/UnixSignals.h"
+#include "lldb/Utility/Event.h"
 #include "lldb/Utility/LLDBLog.h"
+#include "lldb/Utility/Listener.h"
 #include "lldb/Utility/Log.h"
+#include "lldb/Utility/State.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 
 using namespace lldb;
 using namespace lldb_private;
@@ -237,8 +245,276 @@ static bool IsStopped(Process &process) {
   return process.IsStoppedForUser();
 }
 
+/// End the run of \p process, whose stop was just delivered on this thread.
+/// The delivery does that itself, unless a listener that is not an internal
+/// one, such as that of a halt on another thread, hijacked the process
+/// meanwhile. Process::WaitForProcessToStop covers the same case.
+static void EndRun(Process &process) {
+  if (process.StateChangedIsExternallyHijacked())
+    process.GetRunLock().SetStopped();
+}
+
+/// Whether \p process runs, or is about to, and a group stop has to stop it.
+static bool IsRunningOrResuming(Process &process) {
+  if (IsStopped(process))
+    return false;
+  const StateType state = process.GetState();
+  return state == eStateRunning || state == eStateStepping ||
+         state == eStateStopped;
+}
+
+/// Deliver the state changes of \p process that wait in \p listener_sp, in
+/// order, and leave them there for their consumer. That brings the public
+/// state of the process up to date: a stop releases the run lock only if the
+/// running event of its run was delivered first. The caller has hijacked the
+/// events of the process, so that no new event joins these meanwhile.
+static void DeliverQueuedEvents(Process &process,
+                                const ListenerSP &listener_sp) {
+  if (!listener_sp)
+    return;
+  std::vector<EventSP> events;
+  EventSP event_sp;
+  while (listener_sp->GetEventForBroadcasterWithType(
+      &process, Process::eBroadcastBitStateChanged, event_sp,
+      std::chrono::seconds(0)))
+    events.push_back(std::move(event_sp));
+  for (EventSP &queued_event_sp : events)
+    listener_sp->AddEvent(queued_event_sp);
+}
+
+/// Show the stop of \p process, which the group interrupted, as a sync with
+/// \p sync_target_sp. If a thread stopped for a reason of its own at the same
+/// moment, the stop stays as it is.
+static void SetTargetSyncStopInfo(Process &process,
+                                  const TargetSP &sync_target_sp) {
+  UnixSignalsSP signals_sp = process.GetUnixSignals();
+  const int32_t sigstop = signals_sp
+                              ? signals_sp->GetSignalNumberFromName("SIGSTOP")
+                              : LLDB_INVALID_SIGNAL_NUMBER;
+  const int32_t sigint = signals_sp
+                             ? signals_sp->GetSignalNumberFromName("SIGINT")
+                             : LLDB_INVALID_SIGNAL_NUMBER;
+  ThreadList &threads = process.GetThreadList();
+  std::lock_guard<std::recursive_mutex> guard(threads.GetMutex());
+  std::vector<ThreadSP> interrupted_threads;
+  for (const ThreadSP &thread_sp : threads.Threads()) {
+    StopInfoSP stop_info_sp = thread_sp->GetStopInfo();
+    if (!stop_info_sp)
+      continue;
+    // An interrupt shows as itself, or as the signal the server stops the
+    // process with. One that lands in a step shows as the trace or internal
+    // breakpoint stop that ends the step's current move, unless that stop
+    // completed the step.
+    const bool completed_plan = thread_sp->GetCompletedPlan() != nullptr;
+    bool interrupted = false;
+    switch (stop_info_sp->GetStopReason()) {
+    case eStopReasonNone:
+    case eStopReasonTargetSync:
+      continue;
+    case eStopReasonInterrupt:
+      interrupted = true;
+      break;
+    case eStopReasonSignal: {
+      const int32_t signo = stop_info_sp->GetValue();
+      interrupted = signo == sigstop || signo == sigint;
+      break;
+    }
+    case eStopReasonTrace:
+      interrupted = !completed_plan;
+      break;
+    case eStopReasonBreakpoint:
+      interrupted = !completed_plan && !stop_info_sp->ShouldSelect();
+      break;
+    default:
+      break;
+    }
+    if (!interrupted)
+      return;
+    interrupted_threads.push_back(thread_sp);
+  }
+  // A process whose threads have no stop reason reports the stop on its
+  // first thread.
+  if (interrupted_threads.empty())
+    if (ThreadSP thread_sp = threads.GetThreadAtIndex(0))
+      interrupted_threads.push_back(thread_sp);
+  for (const ThreadSP &thread_sp : interrupted_threads)
+    thread_sp->SetStopInfo(
+        StopInfo::CreateStopReasonTargetSync(*thread_sp, sync_target_sp));
+}
+
 static constexpr const char *g_resume_refused =
-    "cannot resume while the target group is resuming its targets";
+    "cannot resume while the target group is stopping or resuming its targets";
+
+namespace {
+/// A process that a group stop has interrupted and waits for.
+struct InterruptedProcess {
+  ProcessSP process_sp;
+  /// When the group stop gives up on the process.
+  std::chrono::steady_clock::time_point deadline;
+  /// When the group stop interrupts the process again.
+  std::chrono::steady_clock::time_point next_interrupt;
+  /// The events of the process that the group stop has delivered.
+  std::vector<EventSP> events;
+};
+} // namespace
+
+/// End the hijack of the events of \p process by \p listener_sp. Then give
+/// \p events, which that listener delivered, and what it still holds of the
+/// process back for their usual consumers.
+static void GiveBackEvents(Process &process, const ListenerSP &listener_sp,
+                           std::vector<EventSP> &events) {
+  process.RestoreProcessEvents();
+  EventSP event_sp;
+  while (listener_sp->GetEventForBroadcaster(&process, event_sp,
+                                             std::chrono::seconds(0)))
+    events.push_back(std::move(event_sp));
+  // The events go where the events of the process go now.
+  for (EventSP &given_back_event_sp : events)
+    process.BroadcastEvent(given_back_event_sp);
+}
+
+/// Stop those of \p processes that run. Each of them is interrupted before
+/// any of them is waited for, so that one that is slow to stop does not keep
+/// the others running. Their stops are then waited for on this thread, each
+/// for up to its process's interrupt timeout. The events of the processes are
+/// delivered on this thread meanwhile, and are given back for their usual
+/// consumers as each process stops.
+///
+/// Process::Halt does not fit here. It refuses a process that was resumed and
+/// whose running event is not delivered yet, it broadcasts the stop before
+/// its caller can show it as a sync with another target, and it waits for one
+/// process at a time.
+///
+/// \param[in] sync_target_sp
+///     The target whose stop these processes stop for.
+///
+/// \param[out] interrupted_a_process
+///     Whether one of the processes ran.
+///
+/// \return
+///     The processes that did not stop in time, and still run.
+static std::vector<ProcessSP>
+StopProcesses(const std::vector<ProcessSP> &processes,
+              const TargetSP &sync_target_sp, bool &interrupted_a_process) {
+  using Clock = std::chrono::steady_clock;
+  // An interrupt that reaches a process before it runs is ignored. Send
+  // another after this long without an event of the process.
+  constexpr std::chrono::seconds interrupt_interval(1);
+  Log *log = GetLog(LLDBLog::Process);
+  interrupted_a_process = false;
+
+  // The events of the processes come to this listener from here on. It has
+  // the name of a synchronous resume's listener: Process treats a stop that
+  // such a listener delivers as a stop for the user, which runs the stop's
+  // hooks and releases the run lock.
+  ListenerSP listener_sp = Listener::MakeListener(
+      Process::ResumeSynchronousHijackListenerName.data());
+
+  // Take over the events of every process, and deliver what each of them
+  // broadcast before. That may include a stop of its own that is already on
+  // its way, which an interrupt could no longer produce.
+  std::vector<ProcessSP> hijacked_processes;
+  for (const ProcessSP &process_sp : processes) {
+    Process &process = *process_sp;
+    // A process that evaluates an expression for the user is stopped for the
+    // user, and its events stay with the expression.
+    if (!IsRunLockTaken(process) && process.GetModIDRef().IsRunningExpression())
+      continue;
+    process.HijackProcessEvents(listener_sp);
+    DeliverQueuedEvents(process, process.GetPrimaryListener());
+    hijacked_processes.push_back(process_sp);
+  }
+
+  // Interrupt every process that runs.
+  std::vector<InterruptedProcess> waiting;
+  for (const ProcessSP &process_sp : hijacked_processes) {
+    Process &process = *process_sp;
+    if (!IsRunningOrResuming(process)) {
+      std::vector<EventSP> no_events;
+      GiveBackEvents(process, listener_sp, no_events);
+      continue;
+    }
+    LLDB_LOG(log, "pid {0}: interrupting", process.GetID());
+    interrupted_a_process = true;
+    process.SendAsyncInterrupt();
+    const Clock::time_point now = Clock::now();
+    waiting.push_back({process_sp,
+                       now + process.GetInterruptTimeout(),
+                       now + interrupt_interval,
+                       {}});
+  }
+
+  std::vector<ProcessSP> timed_out_processes;
+  while (!waiting.empty()) {
+    const Clock::time_point now = Clock::now();
+    Clock::time_point wake_up_time = Clock::time_point::max();
+    for (auto it = waiting.begin(); it != waiting.end();) {
+      Process &process = *it->process_sp;
+      // A process that exited, or whose stop went another way, is done too.
+      bool is_done = !IsRunningOrResuming(process);
+      // A process is late only if no event of it waits to be delivered: this
+      // thread may have spent the time on the events of another process.
+      if (!is_done && now >= it->deadline &&
+          !listener_sp->PeekAtNextEventForBroadcasterWithType(
+              &process, Process::eBroadcastBitStateChanged)) {
+        LLDB_LOG(log, "pid {0}: did not stop in time, state = {1}",
+                 process.GetID(), StateAsCString(process.GetState()));
+        timed_out_processes.push_back(it->process_sp);
+        is_done = true;
+      }
+      if (is_done) {
+        GiveBackEvents(process, listener_sp, it->events);
+        it = waiting.erase(it);
+        continue;
+      }
+      if (now >= it->next_interrupt) {
+        process.SendAsyncInterrupt();
+        it->next_interrupt = now + interrupt_interval;
+      }
+      wake_up_time = std::min({wake_up_time, it->deadline, it->next_interrupt});
+      ++it;
+    }
+    if (waiting.empty())
+      break;
+
+    // Wait for the next event of any of the processes.
+    const Clock::time_point wait_start = Clock::now();
+    const Clock::duration timeout =
+        std::max(Clock::duration::zero(), wake_up_time - wait_start);
+    EventSP event_sp;
+    if (!listener_sp->GetEventForBroadcasterWithType(
+            /*broadcaster=*/nullptr, Process::eBroadcastBitStateChanged,
+            event_sp,
+            std::chrono::duration_cast<std::chrono::microseconds>(timeout)))
+      continue;
+    auto it = llvm::find_if(waiting, [&](const InterruptedProcess &entry) {
+      return event_sp->BroadcasterIs(entry.process_sp.get());
+    });
+    if (it == waiting.end())
+      continue;
+    Process &process = *it->process_sp;
+    it->events.push_back(event_sp);
+    if (!StateIsStoppedState(
+            Process::ProcessEventData::GetStateFromEvent(event_sp.get()),
+            /*must_exist=*/false) ||
+        Process::ProcessEventData::GetRestartedFromEvent(event_sp.get())) {
+      // The process runs, as after a stop of its own that continued.
+      // Interrupt it again right away.
+      it->next_interrupt = now;
+      continue;
+    }
+
+    LLDB_LOG(log, "pid {0}: stopped", process.GetID());
+    EndRun(process);
+    if (Process::ProcessEventData::GetStateFromEvent(event_sp.get()) ==
+            eStateStopped &&
+        Process::ProcessEventData::GetInterruptedFromEvent(event_sp.get()))
+      SetTargetSyncStopInfo(process, sync_target_sp);
+    GiveBackEvents(process, listener_sp, it->events);
+    waiting.erase(it);
+  }
+  return timed_out_processes;
+}
 
 TargetGroupWithRunControl::TargetGroupWithRunControl(
     TargetGroupList &group_list, llvm::StringRef description)
@@ -269,8 +545,89 @@ bool TargetGroupWithRunControl::IsOnPrivateStateThread() const {
 }
 
 void TargetGroupWithRunControl::EndOperation() {
-  std::lock_guard<std::mutex> guard(m_run_mutex);
-  m_operation_in_progress = false;
+  {
+    std::lock_guard<std::mutex> guard(m_run_mutex);
+    m_operation_in_progress = false;
+  }
+  m_run_cv.notify_all();
+}
+
+void TargetGroupWithRunControl::ProcessDidStop(Process &process) {
+  std::shared_ptr<TargetGroupWithRunControl> group_sp =
+      GetEnabledGroup(process);
+  if (!group_sp)
+    return;
+  // A process that was never resumed stops for the first time: the stop that
+  // ends its launch, its attach or its connect.
+  if (process.GetResumeID() == 0)
+    return;
+  // A stop that an operation hijacked is that operation's, such as the stop
+  // that ends an expression, or the one that Process::ResumeSynchronous
+  // waits for. That includes the stops of the peers that a group stop
+  // delivers, as it hijacks their events: they do not stop the group again.
+  if (process.IsHijackedForEvent(Process::eBroadcastBitStateChanged))
+    return;
+  group_sp->StopPeers(process);
+}
+
+void TargetGroupWithRunControl::StopPeers(Process &initiator) {
+  if (IsOnPrivateStateThread())
+    return;
+
+  {
+    std::unique_lock<std::mutex> lock(m_run_mutex);
+    // A stop that the operation on this thread delivered.
+    if (m_operation_in_progress &&
+        m_operation_thread == std::this_thread::get_id())
+      return;
+    // A stop delivered on another thread during an operation waits for it to
+    // end, and then stops the group: a group resume can have just resumed
+    // the processes that this stop has to stop.
+    if (!m_run_cv.wait_for(lock, initiator.GetInterruptTimeout(),
+                           [this] { return !m_operation_in_progress; })) {
+      lock.unlock();
+      ReportWarning(initiator,
+                    llvm::formatv("{0} stopped, but its target group is busy: "
+                                  "not stopping the group's other targets",
+                                  GetTargetName(initiator.GetTarget()))
+                        .str());
+      return;
+    }
+    m_operation_in_progress = true;
+    m_operation_thread = std::this_thread::get_id();
+  }
+  auto end_operation = llvm::make_scope_exit([this] { EndOperation(); });
+
+  // The operation that was waited for may have resumed the initiator.
+  if (initiator.GetState() != eStateStopped || IsRunLockTaken(initiator))
+    return;
+
+  Log *log = GetLog(LLDBLog::Process);
+  const TargetSP initiator_target_sp = initiator.GetTarget().shared_from_this();
+  LLDB_LOG(log, "{0} stops its target group",
+           GetTargetName(*initiator_target_sp));
+  // One phase at a time, in the order of GetPhases().
+  bool interrupted_a_peer = false;
+  for (std::vector<ProcessSP> &peers : GetPhases()) {
+    llvm::erase(peers, initiator.shared_from_this());
+
+    bool interrupted_a_process = false;
+    const std::vector<ProcessSP> timed_out_processes =
+        StopProcesses(peers, initiator_target_sp, interrupted_a_process);
+    interrupted_a_peer |= interrupted_a_process;
+    // A peer that did not stop in time keeps running.
+    for (const ProcessSP &process_sp : timed_out_processes)
+      ReportWarning(initiator,
+                    llvm::formatv("{0} did not stop with its target group "
+                                  "within {1} seconds",
+                                  GetTargetName(process_sp->GetTarget()),
+                                  process_sp->GetInterruptTimeout().count())
+                        .str());
+  }
+  // The target that stopped the others is the one to look at.
+  if (interrupted_a_peer)
+    initiator_target_sp->GetDebugger().GetTargetList().SetSelectedTarget(
+        initiator_target_sp);
 }
 
 std::optional<Status> TargetGroupWithRunControl::Resume(Process &process) {
@@ -325,6 +682,7 @@ TargetGroupWithRunControl::ResumeProcesses(Process &initiator) {
     return error;
   };
   Status error;
+  bool resumed_a_peer = false;
   for (const ProcessSP &process_sp : processes) {
     if (process_sp.get() == &initiator) {
       error = resume(initiator);
@@ -338,8 +696,10 @@ TargetGroupWithRunControl::ResumeProcesses(Process &initiator) {
         process_sp->GetModIDRef().IsRunningExpression())
       continue;
     Status peer_error = resume(*process_sp);
-    if (peer_error.Success())
+    if (peer_error.Success()) {
+      resumed_a_peer = true;
       continue;
+    }
     ReportWarning(initiator,
                   llvm::formatv("failed to resume {0} with its target group: "
                                 "{1}",
@@ -348,5 +708,9 @@ TargetGroupWithRunControl::ResumeProcesses(Process &initiator) {
                       .str());
   }
   EndOperation();
+
+  // Keep the group together: stop again what was resumed.
+  if (error.Fail() && resumed_a_peer)
+    StopPeers(initiator);
   return error;
 }

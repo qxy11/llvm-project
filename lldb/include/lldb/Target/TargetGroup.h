@@ -15,6 +15,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ExtensibleRTTI.h"
 
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -93,27 +94,45 @@ private:
   std::vector<Entry> m_entries;
 };
 
-/// A target group whose targets' processes resume together.
+/// A target group whose targets' processes stop and resume together.
 ///
-/// When the user resumes a process, the resuming thread resumes every stopped
-/// process of the group, in the reverse of the order of GetPhases(). That is
-/// a group operation. Only one runs at a time, on the thread that started it. Until
-/// it ends, every other resume of a process of the group is refused, also
-/// one from a callback that the operation runs on its own thread.
+/// When a process of the group stops for the user, the thread that delivers
+/// that stop interrupts the group's other running processes, and waits for
+/// their stops before the stop is reported. When the user resumes a process,
+/// the resuming thread resumes every stopped process of the group, in the
+/// reverse of the order of GetPhases(). Both are group operations. Only one
+/// runs at a time, on the thread that started it. Until it ends, every other
+/// resume of a process of the group is refused, also one from a callback
+/// that the operation runs on its own thread.
 ///
-/// A process that evaluates an expression for the user counts as stopped,
-/// and the group does not resume it.
+/// A group stop stops the processes one phase of GetPhases() at a time. It
+/// interrupts all the processes of a phase before it waits for any of them,
+/// and waits for each for up to that process's
+/// target.process.interrupt-timeout. The stop is complete when each
+/// process has stopped or has run out of time. A process that ran out of time
+/// keeps running, and a warning names it. The next group resume leaves it
+/// alone, and the next group stop interrupts it again.
 ///
-/// Process calls Resume, which does nothing on a private state thread: a
-/// resume there is a plug-in's and resumes that process only. A synchronous
-/// resume, Process::ResumeSynchronous, is not covered: it resumes its
-/// process only.
+/// A process that evaluates an expression for the user counts as stopped:
+/// the group does not resume it or interrupt it.
+///
+/// Process calls ProcessDidStop and Resume. Neither does anything on a
+/// private state thread, where a resume is a plug-in's and resumes that
+/// process only. A synchronous resume, Process::ResumeSynchronous, is not
+/// covered: it resumes its process only, and the stop that it waits for
+/// does not stop the group.
 class TargetGroupWithRunControl
     : public llvm::RTTIExtends<TargetGroupWithRunControl, TargetGroup> {
   using Base = llvm::RTTIExtends<TargetGroupWithRunControl, TargetGroup>;
 
 public:
   static char ID;
+
+  /// Called where \p process has stopped for the user and will not restart.
+  /// Stops the other processes of the process's group, and returns when the
+  /// group stop is complete. Does nothing for a stop that an expression or
+  /// another internal operation consumes, and for a process's first stop.
+  static void ProcessDidStop(Process &process);
 
   /// Called first by Process::Resume.
   ///
@@ -153,11 +172,13 @@ private:
   /// the group.
   bool IsOnPrivateStateThread() const;
 
+  void StopPeers(Process &initiator);
   std::optional<Status> ResumeProcesses(Process &initiator);
   void EndOperation();
 
   /// Protects the members below. Not held while calling into a Process.
   std::mutex m_run_mutex;
+  std::condition_variable m_run_cv;
   /// Whether a group operation is in progress, and the thread that runs it.
   bool m_operation_in_progress = false;
   std::thread::id m_operation_thread;

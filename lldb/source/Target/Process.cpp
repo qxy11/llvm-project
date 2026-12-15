@@ -3608,6 +3608,10 @@ Status Process::Halt(bool clear_thread_plans, bool use_run_lock) {
                                              StateAsCString(GetState()));
   }
 
+  // A halt that takes the run lock stops the process for the user.
+  if (use_run_lock && state == eStateStopped)
+    TargetGroupWithRunControl::ProcessDidStop(*this);
+
   BroadcastEvent(event_sp);
 
   return Status();
@@ -4636,8 +4640,13 @@ void Process::ProcessEventData::DoOnRemoval(Event *event_ptr) {
   // than a plain interrupt (e.g. we had already stopped for a breakpoint when
   // the halt request came through) don't do the StopInfo actions, as they may
   // end up restarting the process.
-  if (m_interrupted)
+  if (m_interrupted) {
+    // An interrupt stops the process for the user. Process::Halt reports its
+    // own stop, as its listener hijacks this event.
+    if (m_state == eStateStopped)
+      TargetGroupWithRunControl::ProcessDidStop(*process_sp);
     return;
+  }
 
   // If we're not stopped or have restarted, then skip the StopInfo actions:
   if (m_state != eStateStopped || m_restarted) {
@@ -4669,6 +4678,8 @@ void Process::ProcessEventData::DoOnRemoval(Event *event_ptr) {
       // so watch for that.
       if (process_sp->GetTarget().RunStopHooks())
         SetRestarted(true);
+      else
+        TargetGroupWithRunControl::ProcessDidStop(*process_sp);
     }
   }
 }
