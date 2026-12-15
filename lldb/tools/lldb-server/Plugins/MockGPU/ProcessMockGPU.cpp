@@ -15,8 +15,10 @@
 #include "lldb/Utility/ProcessInfo.h"
 #include "lldb/Utility/Status.h"
 #include "lldb/Utility/UnimplementedError.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/Process.h"
+#include <chrono>
 #include <csignal>
 #include <mutex>
 
@@ -42,6 +44,9 @@ void ProcessMockGPU::ReportStop(ThreadMockGPU &thread, StopReason reason,
 
 Status ProcessMockGPU::Resume(const ResumeActionList &resume_actions) {
   std::lock_guard<std::recursive_mutex> guard(m_state_mutex);
+
+  // An interrupt that the last run did not wait for does not stop this one.
+  m_pending_interrupt.reset();
 
   // Prefer an already active thread, which can stop before anything runs.
   NativeThreadProtocol *activation_thread = nullptr;
@@ -179,6 +184,34 @@ Status ProcessMockGPU::Interrupt() {
   // client can tell it from a stop of the GPU's own. Interrupting a GPU that
   // has already stopped succeeds and does nothing, deliberately: the client
   // relies on that when its interrupt races a stop.
+  // Lets a test make the GPU slow to stop.
+  unsigned delay_ms = 0;
+  if (std::optional<std::string> delay =
+          llvm::sys::Process::GetEnv("LLDB_MOCK_GPU_INTERRUPT_DELAY_MS");
+      delay && llvm::to_integer(*delay, delay_ms)) {
+    // One stop answers every interrupt that comes while it is pending.
+    std::lock_guard<std::recursive_mutex> guard(m_state_mutex);
+    if (GetState() != eStateRunning || m_pending_interrupt)
+      return Status();
+    // The weak token expires when the GPU resumes again, and when the
+    // process is destroyed on this loop.
+    m_pending_interrupt = std::make_shared<bool>(true);
+    std::weak_ptr<bool> pending_interrupt = m_pending_interrupt;
+    m_main_loop.AddCallback(
+        [this, pending_interrupt](MainLoopBase &) {
+          std::shared_ptr<bool> interrupt = pending_interrupt.lock();
+          if (!interrupt)
+            return;
+          std::lock_guard<std::recursive_mutex> guard(m_state_mutex);
+          if (m_pending_interrupt != interrupt)
+            return;
+          m_pending_interrupt.reset();
+          StopWith(eStopReasonSignal, SIGSTOP);
+        },
+        std::chrono::milliseconds(delay_ms));
+    return Status();
+  }
+
   StopWith(eStopReasonSignal, SIGSTOP);
   return Status();
 }

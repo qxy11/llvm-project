@@ -34,6 +34,8 @@ class ProcessMockGPU : public NativeProcessProtocol {
   MainLoop &m_main_loop;
   // Guarded by m_state_mutex.
   std::shared_ptr<ResumeStop> m_pending_resume_stop;
+  // Set while a delayed interrupt is on its way. Guarded by m_state_mutex.
+  std::shared_ptr<bool> m_pending_interrupt;
   bool m_detach_failed = false;
 
 public:
