@@ -1301,6 +1301,12 @@ public:
   /// \see lldb::StateType
   lldb::StateType GetState();
 
+  /// Whether the last state change delivered to the process's consumers was
+  /// a stop that did not restart the process, as a stop's actions or stop
+  /// hooks can. A resume does not change this until its running event is
+  /// delivered: the public run lock covers that time.
+  bool IsStoppedForUser() const { return m_stopped_for_user; }
+
   lldb::ExpressionResults
   RunThreadPlan(ExecutionContext &exe_ctx, lldb::ThreadPlanSP &thread_plan_sp,
                 const EvaluateExpressionOptions &options,
@@ -3372,6 +3378,9 @@ protected:
   std::vector<PreResumeCallbackAndBaton> m_pre_resume_actions;
   ProcessRunLock m_public_run_lock;
   ProcessRunLock m_private_run_lock;
+  /// See IsStoppedForUser(). Updated as ProcessEventData delivers a state
+  /// change.
+  std::atomic<bool> m_stopped_for_user = false;
   bool m_currently_handling_do_on_removals;
   bool m_resume_requested; // If m_currently_handling_event or
                            // m_currently_handling_do_on_removals are true,

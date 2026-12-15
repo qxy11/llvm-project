@@ -5225,6 +5225,12 @@ void TargetProperties::SetRequireHardwareBreakpoints(bool b) {
   m_collection_sp->SetPropertyAtIndex(idx, b);
 }
 
+bool TargetProperties::GetGroupStopPeers() const {
+  const uint32_t idx = ePropertyGroupStopPeers;
+  return GetPropertyAtIndexAs<bool>(
+      idx, g_target_properties[idx].default_uint_value != 0);
+}
+
 bool TargetProperties::GetAutoInstallMainExecutable() const {
   const uint32_t idx = ePropertyAutoInstallMainExecutable;
   return GetPropertyAtIndexAs<bool>(

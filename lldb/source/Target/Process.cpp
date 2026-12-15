@@ -61,6 +61,7 @@
 #include "lldb/Target/StructuredDataPlugin.h"
 #include "lldb/Target/SystemRuntime.h"
 #include "lldb/Target/Target.h"
+#include "lldb/Target/TargetGroup.h"
 #include "lldb/Target/TargetList.h"
 #include "lldb/Target/Thread.h"
 #include "lldb/Target/ThreadGroupSIMD.h"
@@ -1351,6 +1352,9 @@ void Process::SetPublicState(StateType new_state, bool restarted) {
 }
 
 Status Process::Resume() {
+  if (std::optional<Status> status = TargetGroupWithRunControl::Resume(*this))
+    return std::move(*status);
+
   Log *log(GetLog(LLDBLog::State | LLDBLog::Process));
   LLDB_LOGF(log, "(plugin = %s) -- locking run lock", GetPluginName().data());
   if (!m_public_run_lock.SetRunning()) {
@@ -4610,6 +4614,13 @@ void Process::ProcessEventData::DoOnRemoval(Event *event_ptr) {
   if (m_update_state != 1)
     return;
   m_update_state++;
+
+  // The process is stopped for the user once this stop is delivered, unless
+  // its delivery restarts the process.
+  process_sp->m_stopped_for_user = false;
+  auto update_stopped_for_user = llvm::make_scope_exit([&] {
+    process_sp->m_stopped_for_user = m_state == eStateStopped && !m_restarted;
+  });
 
   process_sp->SetPublicState(
       m_state, Process::ProcessEventData::GetRestartedFromEvent(event_ptr));

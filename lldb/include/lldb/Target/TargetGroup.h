@@ -9,6 +9,7 @@
 #ifndef LLDB_TARGET_TARGETGROUP_H
 #define LLDB_TARGET_TARGETGROUP_H
 
+#include "lldb/Utility/Status.h"
 #include "lldb/lldb-forward.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lldb_private {
@@ -91,11 +93,88 @@ private:
   std::vector<Entry> m_entries;
 };
 
+/// A target group whose targets' processes resume together.
+///
+/// When the user resumes a process, the resuming thread resumes every stopped
+/// process of the group, in the reverse of the order of GetPhases(). That is
+/// a group operation. Only one runs at a time, on the thread that started it. Until
+/// it ends, every other resume of a process of the group is refused, also
+/// one from a callback that the operation runs on its own thread.
+///
+/// A process that evaluates an expression for the user counts as stopped,
+/// and the group does not resume it.
+///
+/// Process calls Resume, which does nothing on a private state thread: a
+/// resume there is a plug-in's and resumes that process only. A synchronous
+/// resume, Process::ResumeSynchronous, is not covered: it resumes its
+/// process only.
+class TargetGroupWithRunControl
+    : public llvm::RTTIExtends<TargetGroupWithRunControl, TargetGroup> {
+  using Base = llvm::RTTIExtends<TargetGroupWithRunControl, TargetGroup>;
+
+public:
+  static char ID;
+
+  /// Called first by Process::Resume.
+  ///
+  /// \return
+  ///     std::nullopt if the caller should resume \p process alone, as
+  ///     without a group. Otherwise the group handled the request and this is
+  ///     its result: it resumed its stopped processes, or it refused the
+  ///     resume because a group operation is in progress.
+  static std::optional<Status> Resume(Process &process);
+
+protected:
+  TargetGroupWithRunControl(TargetGroupList &group_list,
+                            llvm::StringRef description);
+
+  /// Whether the group's run control is enabled right now.
+  virtual bool IsRunControlEnabled() const = 0;
+
+  /// The live processes of the group, in phases. A group stop stops one phase
+  /// at a time, in this order: it interrupts the processes of a phase
+  /// together, and waits for them before it goes on to the next phase. A
+  /// group resume resumes the phases in the reverse order. A process that can
+  /// wait for others, as a plug-in can make a CPU wait for its accelerators,
+  /// goes in an earlier phase than they do, so that it only runs while they
+  /// run.
+  virtual std::vector<std::vector<lldb::ProcessSP>> GetPhases() const = 0;
+
+private:
+  /// The group of \p process, if its run control is enabled right now.
+  static std::shared_ptr<TargetGroupWithRunControl>
+  GetEnabledGroup(Process &process);
+
+  /// The processes of GetPhases(), in the order a group resume resumes them:
+  /// the last phase first.
+  std::vector<lldb::ProcessSP> GetLiveProcesses() const;
+
+  /// Whether the calling thread is the private state thread of a process of
+  /// the group.
+  bool IsOnPrivateStateThread() const;
+
+  std::optional<Status> ResumeProcesses(Process &initiator);
+  void EndOperation();
+
+  /// Protects the members below. Not held while calling into a Process.
+  std::mutex m_run_mutex;
+  /// Whether a group operation is in progress, and the thread that runs it.
+  bool m_operation_in_progress = false;
+  std::thread::id m_operation_thread;
+  /// The process that the operation is resuming with Process::Resume, which
+  /// calls back into the group: the one resume that an operation lets
+  /// through.
+  Process *m_resuming_process = nullptr;
+};
+
 /// A group that accepts a CPU target as its first member, followed by
-/// accelerator targets.
+/// accelerator targets. Its run control is enabled while
+/// target.group-stop-peers is set on the CPU target.
 class TargetGroupCPUAndAccelerators final
-    : public llvm::RTTIExtends<TargetGroupCPUAndAccelerators, TargetGroup> {
-  using Base = llvm::RTTIExtends<TargetGroupCPUAndAccelerators, TargetGroup>;
+    : public llvm::RTTIExtends<TargetGroupCPUAndAccelerators,
+                               TargetGroupWithRunControl> {
+  using Base = llvm::RTTIExtends<TargetGroupCPUAndAccelerators,
+                                 TargetGroupWithRunControl>;
 
 public:
   static char ID;
@@ -111,6 +190,10 @@ private:
 
   llvm::Error ValidateTargetAddition(const lldb::TargetSP &target_sp,
                                      Role role) const override;
+
+  bool IsRunControlEnabled() const override;
+
+  std::vector<std::vector<lldb::ProcessSP>> GetPhases() const override;
 };
 
 } // namespace lldb_private
