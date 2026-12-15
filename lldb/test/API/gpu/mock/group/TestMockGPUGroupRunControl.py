@@ -84,8 +84,7 @@ class TestMockGPUGroupRunControl(GpuTestCaseBase):
 
     def continue_to_group_stop(self, process, gpu_process):
         """Continue the host in asynchronous mode, and pull events until both
-        processes have stopped. A synchronous continue resumes and waits for
-        the host only."""
+        processes have stopped."""
         self.dbg.SetAsync(True)
         self.addTearDownHook(lambda: self.dbg.SetAsync(False))
         self.assertSuccess(process.Continue())
@@ -124,6 +123,63 @@ class TestMockGPUGroupRunControl(GpuTestCaseBase):
         self.assertStopReason(gpu_thread.GetStopReason(), lldb.eStopReasonException)
         self.assertEqual(gpu_thread.GetStopDescription(256), "mock GPU exception")
         self.assertEqual(self.dbg.GetSelectedTarget(), gpu_target)
+
+    def test_gpu_stop_during_a_plain_synchronous_resume(self):
+        """The GPU stopping while a synchronous resume of the host waits
+        without the group, as one that started before the GPU connected does,
+        stops the host for eStopReasonTargetSync, and that resume returns."""
+        target, process, thread, _ = self.run_to_host_breakpoint(MODE_GPU_STOPS)
+        gpu_process = self.gpu_process
+        gpu_id = gpu_process.GetUniqueID()
+        # The plug-in resumes the GPU, which stops once the host runs on.
+        value = target.EvaluateExpression(
+            "(int)(gpu_resume_and_wait_for_resume(), 123)"
+        )
+        self.assertEqual(value.GetValueAsSigned(), 123)
+
+        # Without the group, the host's synchronous continue waits on its own.
+        self.dbg.SetSelectedTarget(target)
+        self.runCmd("settings set target.group-stop-peers false")
+        # Drop the events of the run so far, so the next GPU stop is the new one.
+        listener = self.dbg.GetListener()
+        event = lldb.SBEvent()
+        while listener.GetNextEvent(event):
+            pass
+        errors = []
+
+        def deliver_gpu_stop_with_the_group():
+            # The continue holds the target's API lock: use no API that takes
+            # it. Turn the group on once the GPU's stop is queued, and then
+            # deliver that stop, which stops the host.
+            event = lldb.SBEvent()
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                if not listener.PeekAtNextEvent(event):
+                    time.sleep(0.05)
+                    continue
+                state = lldb.SBProcess.GetStateFromEvent(event)
+                is_gpu = (
+                    lldb.SBProcess.GetProcessFromEvent(event).GetUniqueID() == gpu_id
+                )
+                if is_gpu and state == lldb.eStateStopped:
+                    lldb.SBDebugger.SetInternalVariable(
+                        "target.group-stop-peers", "true", self.dbg.GetInstanceName()
+                    )
+                    listener.GetNextEvent(event)
+                    return
+                listener.GetNextEvent(event)
+            errors.append("the GPU did not stop")
+
+        worker = threading.Thread(target=deliver_gpu_stop_with_the_group)
+        worker.start()
+        error = process.Continue()
+        worker.join()
+        self.assertEqual(errors, [])
+        self.assertSuccess(error)
+        self.assert_target_sync(process, self.gpu_target)
+        self.assertState(gpu_process.GetState(), lldb.eStateStopped)
+        gpu_thread = gpu_process.GetThreadAtIndex(0)
+        self.assertStopReason(gpu_thread.GetStopReason(), lldb.eStopReasonException)
 
     def test_resume_is_refused_during_a_group_stop(self):
         """While a group stop waits for the GPU, which is slow to stop here,

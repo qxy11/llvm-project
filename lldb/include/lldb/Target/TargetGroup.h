@@ -105,6 +105,9 @@ private:
 /// resume of a process of the group is refused, also one from a callback
 /// that the operation runs on its own thread.
 ///
+/// While a synchronous resume waits for the group to stop, a resume from
+/// another thread is refused too.
+///
 /// A group stop stops the processes one phase of GetPhases() at a time. It
 /// interrupts all the processes of a phase before it waits for any of them,
 /// and waits for each for up to that process's
@@ -116,11 +119,9 @@ private:
 /// A process that evaluates an expression for the user counts as stopped:
 /// the group does not resume it or interrupt it.
 ///
-/// Process calls ProcessDidStop and Resume. Neither does anything on a
-/// private state thread, where a resume is a plug-in's and resumes that
-/// process only. A synchronous resume, Process::ResumeSynchronous, is not
-/// covered: it resumes its process only, and the stop that it waits for
-/// does not stop the group.
+/// Process calls ProcessDidStop, Resume and ResumeSynchronous. None of them
+/// does anything on a private state thread, where a resume is a plug-in's
+/// and resumes that process only.
 class TargetGroupWithRunControl
     : public llvm::RTTIExtends<TargetGroupWithRunControl, TargetGroup> {
   using Base = llvm::RTTIExtends<TargetGroupWithRunControl, TargetGroup>;
@@ -140,8 +141,24 @@ public:
   ///     std::nullopt if the caller should resume \p process alone, as
   ///     without a group. Otherwise the group handled the request and this is
   ///     its result: it resumed its stopped processes, or it refused the
-  ///     resume because a group operation is in progress.
+  ///     resume because a group operation or another thread's synchronous
+  ///     resume is in progress.
   static std::optional<Status> Resume(Process &process);
+
+  /// Called first by Process::ResumeSynchronous. Does what Resume does, and
+  /// then waits until \p process has stopped again and the group stop that
+  /// follows the first stop of a process is complete. The stops of the
+  /// group's processes are reported to \p stream. It also refuses the resume
+  /// while another thread's synchronous resume waits.
+  ///
+  /// \return
+  ///     As Resume. A resume that the group handled succeeds if \p process
+  ///     has stopped or exited, as without a group, also when the group stop
+  ///     left another process running. It fails if the group could not stop
+  ///     \p process in time, and if \p process detached or went away
+  ///     without an event.
+  static std::optional<Status> ResumeSynchronous(Process &process,
+                                                 Stream *stream);
 
 protected:
   TargetGroupWithRunControl(TargetGroupList &group_list,
@@ -173,7 +190,15 @@ private:
   bool IsOnPrivateStateThread() const;
 
   void StopPeers(Process &initiator);
-  std::optional<Status> ResumeProcesses(Process &initiator);
+  std::optional<Status> ResumeProcesses(Process &initiator, Stream *stream,
+                                        bool synchronous);
+  Status WaitForSynchronousStop(Process &initiator,
+                                const lldb::ListenerSP &listener_sp,
+                                Stream *stream);
+  void
+  EndSynchronousResume(const lldb::ListenerSP &listener_sp,
+                       const std::vector<lldb::ProcessSP> &hijacked_processes,
+                       Stream *stream);
   void EndOperation();
 
   /// Protects the members below. Not held while calling into a Process.
@@ -186,6 +211,14 @@ private:
   /// calls back into the group: the one resume that an operation lets
   /// through.
   Process *m_resuming_process = nullptr;
+  /// During a synchronous resume: the listener that receives the events of
+  /// the group's processes, except those that evaluate an expression, the
+  /// thread that waits on it, the process the resume waits for, and whether
+  /// a group stop failed to stop that process.
+  lldb::ListenerSP m_sync_listener_sp;
+  std::thread::id m_sync_thread;
+  lldb::ProcessWP m_sync_process_wp;
+  bool m_sync_stop_failed = false;
 };
 
 /// A group that accepts a CPU target as its first member, followed by

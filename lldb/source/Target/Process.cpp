@@ -1372,6 +1372,10 @@ Status Process::Resume() {
 }
 
 Status Process::ResumeSynchronous(Stream *stream) {
+  if (std::optional<Status> status =
+          TargetGroupWithRunControl::ResumeSynchronous(*this, stream))
+    return std::move(*status);
+
   Log *log(GetLog(LLDBLog::State | LLDBLog::Process));
   LLDB_LOGF(log, "Process::ResumeSynchronous -- locking run lock");
   if (!m_public_run_lock.SetRunning()) {

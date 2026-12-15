@@ -388,6 +388,9 @@ static void GiveBackEvents(Process &process, const ListenerSP &listener_sp,
 /// \param[in] sync_target_sp
 ///     The target whose stop these processes stop for.
 ///
+/// \param[in] sync_listener_sp
+///     The listener of a synchronous group resume, if one is waiting.
+///
 /// \param[out] interrupted_a_process
 ///     Whether one of the processes ran.
 ///
@@ -395,7 +398,8 @@ static void GiveBackEvents(Process &process, const ListenerSP &listener_sp,
 ///     The processes that did not stop in time, and still run.
 static std::vector<ProcessSP>
 StopProcesses(const std::vector<ProcessSP> &processes,
-              const TargetSP &sync_target_sp, bool &interrupted_a_process) {
+              const TargetSP &sync_target_sp,
+              const ListenerSP &sync_listener_sp, bool &interrupted_a_process) {
   using Clock = std::chrono::steady_clock;
   // An interrupt that reaches a process before it runs is ignored. Send
   // another after this long without an event of the process.
@@ -422,6 +426,7 @@ StopProcesses(const std::vector<ProcessSP> &processes,
       continue;
     process.HijackProcessEvents(listener_sp);
     DeliverQueuedEvents(process, process.GetPrimaryListener());
+    DeliverQueuedEvents(process, sync_listener_sp);
     hijacked_processes.push_back(process_sp);
   }
 
@@ -561,11 +566,10 @@ void TargetGroupWithRunControl::ProcessDidStop(Process &process) {
   // ends its launch, its attach or its connect.
   if (process.GetResumeID() == 0)
     return;
-  // A stop that an operation hijacked is that operation's, such as the stop
-  // that ends an expression, or the one that Process::ResumeSynchronous
-  // waits for. That includes the stops of the peers that a group stop
-  // delivers, as it hijacks their events: they do not stop the group again.
-  if (process.IsHijackedForEvent(Process::eBroadcastBitStateChanged))
+  // A stop that an internal operation hijacked is that operation's, such as
+  // the stop that ends an expression or the one before a detach.
+  if (process.IsHijackedForEvent(Process::eBroadcastBitStateChanged) &&
+      !process.StateChangedIsHijackedForSynchronousResume())
     return;
   group_sp->StopPeers(process);
 }
@@ -574,6 +578,7 @@ void TargetGroupWithRunControl::StopPeers(Process &initiator) {
   if (IsOnPrivateStateThread())
     return;
 
+  ListenerSP sync_listener_sp;
   {
     std::unique_lock<std::mutex> lock(m_run_mutex);
     // A stop that the operation on this thread delivered.
@@ -595,6 +600,7 @@ void TargetGroupWithRunControl::StopPeers(Process &initiator) {
     }
     m_operation_in_progress = true;
     m_operation_thread = std::this_thread::get_id();
+    sync_listener_sp = m_sync_listener_sp;
   }
   auto end_operation = llvm::make_scope_exit([this] { EndOperation(); });
 
@@ -612,17 +618,21 @@ void TargetGroupWithRunControl::StopPeers(Process &initiator) {
     llvm::erase(peers, initiator.shared_from_this());
 
     bool interrupted_a_process = false;
-    const std::vector<ProcessSP> timed_out_processes =
-        StopProcesses(peers, initiator_target_sp, interrupted_a_process);
+    const std::vector<ProcessSP> timed_out_processes = StopProcesses(
+        peers, initiator_target_sp, sync_listener_sp, interrupted_a_process);
     interrupted_a_peer |= interrupted_a_process;
     // A peer that did not stop in time keeps running.
-    for (const ProcessSP &process_sp : timed_out_processes)
+    for (const ProcessSP &process_sp : timed_out_processes) {
       ReportWarning(initiator,
                     llvm::formatv("{0} did not stop with its target group "
                                   "within {1} seconds",
                                   GetTargetName(process_sp->GetTarget()),
                                   process_sp->GetInterruptTimeout().count())
                         .str());
+      std::lock_guard<std::mutex> guard(m_run_mutex);
+      if (m_sync_process_wp.lock() == process_sp)
+        m_sync_stop_failed = true;
+    }
   }
   // The target that stopped the others is the one to look at.
   if (interrupted_a_peer)
@@ -633,12 +643,22 @@ void TargetGroupWithRunControl::StopPeers(Process &initiator) {
 std::optional<Status> TargetGroupWithRunControl::Resume(Process &process) {
   if (std::shared_ptr<TargetGroupWithRunControl> group_sp =
           GetEnabledGroup(process))
-    return group_sp->ResumeProcesses(process);
+    return group_sp->ResumeProcesses(process, /*stream=*/nullptr,
+                                     /*synchronous=*/false);
   return std::nullopt;
 }
 
 std::optional<Status>
-TargetGroupWithRunControl::ResumeProcesses(Process &initiator) {
+TargetGroupWithRunControl::ResumeSynchronous(Process &process, Stream *stream) {
+  if (std::shared_ptr<TargetGroupWithRunControl> group_sp =
+          GetEnabledGroup(process))
+    return group_sp->ResumeProcesses(process, stream, /*synchronous=*/true);
+  return std::nullopt;
+}
+
+std::optional<Status>
+TargetGroupWithRunControl::ResumeProcesses(Process &initiator, Stream *stream,
+                                           bool synchronous) {
   // A resume on a private state thread is a plug-in's.
   if (IsOnPrivateStateThread())
     return std::nullopt;
@@ -648,6 +668,10 @@ TargetGroupWithRunControl::ResumeProcesses(Process &initiator) {
   if (processes.size() < 2 || initiator.GetState() != eStateStopped ||
       IsRunLockTaken(initiator))
     return std::nullopt;
+  ListenerSP sync_listener_sp;
+  if (synchronous)
+    sync_listener_sp = Listener::MakeListener(
+        Process::ResumeSynchronousHijackListenerName.data());
   {
     std::lock_guard<std::mutex> guard(m_run_mutex);
     if (m_operation_in_progress) {
@@ -661,13 +685,44 @@ TargetGroupWithRunControl::ResumeProcesses(Process &initiator) {
       }
       return Status::FromErrorString(g_resume_refused);
     }
+    // A synchronous resume lasts until the group has stopped again, and no
+    // other thread resumes the group meanwhile. A synchronous resume from a
+    // callback that the waiting thread runs outside an operation, as a
+    // scripted stop hook can, resumes its process alone and waits for it, as
+    // it does without a group.
+    if (m_sync_listener_sp) {
+      if (m_sync_thread != std::this_thread::get_id())
+        return Status::FromErrorString(g_resume_refused);
+      if (synchronous)
+        return std::nullopt;
+    }
     m_operation_in_progress = true;
     m_operation_thread = std::this_thread::get_id();
+    if (synchronous) {
+      m_sync_listener_sp = sync_listener_sp;
+      m_sync_thread = std::this_thread::get_id();
+      m_sync_process_wp = initiator.shared_from_this();
+      m_sync_stop_failed = false;
+    }
   }
 
   Log *log = GetLog(LLDBLog::Process);
-  LLDB_LOG(log, "{0} resumes its target group",
-           GetTargetName(initiator.GetTarget()));
+  LLDB_LOG(log, "{0} resumes its target group{1}",
+           GetTargetName(initiator.GetTarget()),
+           synchronous ? " synchronously" : "");
+  // In a synchronous resume, one listener receives the events of every
+  // process, so that the stop of any of them is delivered on this thread,
+  // where it stops the others. The events of a process that evaluates an
+  // expression stay with the expression.
+  std::vector<ProcessSP> hijacked_processes;
+  if (synchronous) {
+    for (const ProcessSP &process_sp : processes) {
+      if (process_sp->GetModIDRef().IsRunningExpression())
+        continue;
+      process_sp->HijackProcessEvents(sync_listener_sp);
+      hijacked_processes.push_back(process_sp);
+    }
+  }
 
   // Process::Resume comes back here for each process. That one call is let
   // through, and resumes its process alone.
@@ -709,8 +764,97 @@ TargetGroupWithRunControl::ResumeProcesses(Process &initiator) {
   }
   EndOperation();
 
-  // Keep the group together: stop again what was resumed.
-  if (error.Fail() && resumed_a_peer)
-    StopPeers(initiator);
+  if (error.Fail()) {
+    // Keep the group together: stop again what was resumed.
+    if (resumed_a_peer)
+      StopPeers(initiator);
+  } else if (synchronous) {
+    // Nothing else may deliver what the processes broadcast before this
+    // resume. A stop among that stops the group, as a later one does.
+    for (const ProcessSP &process_sp : hijacked_processes)
+      DeliverQueuedEvents(*process_sp, process_sp->GetPrimaryListener());
+    error = WaitForSynchronousStop(initiator, sync_listener_sp, stream);
+  }
+
+  if (synchronous)
+    EndSynchronousResume(sync_listener_sp, hijacked_processes, stream);
   return error;
+}
+
+Status TargetGroupWithRunControl::WaitForSynchronousStop(
+    Process &initiator, const ListenerSP &listener_sp, Stream *stream) {
+  // Deliver the events of every process until the initiator stops, and
+  // report them as the debugger's event thread does. The stop of a peer stops
+  // the group from here, the initiator included. Process::WaitForProcessToStop
+  // reads the events of one process only.
+  bool is_gone = false;
+  while (true) {
+    bool stop_failed = false;
+    {
+      std::lock_guard<std::mutex> guard(m_run_mutex);
+      stop_failed = m_sync_stop_failed;
+    }
+    // Wake up regularly: a group stop on another thread that fails to stop
+    // the initiator sends no event, and neither does an initiator whose last
+    // event went to another listener. After a group stop that failed to stop
+    // the initiator, only deliver what has arrived: the initiator may have
+    // stopped since.
+    EventSP event_sp;
+    if (!listener_sp->GetEvent(event_sp,
+                               std::chrono::seconds(stop_failed ? 0 : 1))) {
+      if (stop_failed || is_gone)
+        break;
+      is_gone = !initiator.IsAlive();
+      continue;
+    }
+    ProcessSP process_sp =
+        Process::ProcessEventData::GetProcessFromEvent(event_sp.get());
+    if (!process_sp)
+      continue;
+    bool pop_process_io_handler = true;
+    Process::HandleProcessStateChangedEvent(
+        event_sp, stream, SelectMostRelevantFrame, pop_process_io_handler);
+    if (process_sp.get() != &initiator ||
+        Process::ProcessEventData::GetRestartedFromEvent(event_sp.get()))
+      continue;
+    const StateType state =
+        Process::ProcessEventData::GetStateFromEvent(event_sp.get());
+    if (state == eStateDetached)
+      break;
+    if (StateIsStoppedState(state, /*must_exist=*/false)) {
+      EndRun(initiator);
+      return Status();
+    }
+  }
+  return Status::FromErrorStringWithFormatv(
+      "process not in stopped state after synchronous resume: {0}",
+      StateAsCString(initiator.GetState()));
+}
+
+void TargetGroupWithRunControl::EndSynchronousResume(
+    const ListenerSP &listener_sp,
+    const std::vector<ProcessSP> &hijacked_processes, Stream *stream) {
+  // A group stop on another thread hijacks the events of the process that it
+  // stops, above this resume's listener. Let it finish, so that each takes
+  // back its own listener, and hold the group while this one is taken back.
+  // The wait needs no timeout of its own: an operation ends within the
+  // timeouts of its processes.
+  {
+    std::unique_lock<std::mutex> lock(m_run_mutex);
+    m_run_cv.wait(lock, [this] { return !m_operation_in_progress; });
+    m_operation_in_progress = true;
+    m_operation_thread = std::this_thread::get_id();
+    m_sync_listener_sp.reset();
+    m_sync_process_wp.reset();
+  }
+  for (const ProcessSP &process_sp : hijacked_processes)
+    process_sp->RestoreProcessEvents();
+  EndOperation();
+  // Deliver what arrived after the stop, as nothing else reads this listener.
+  EventSP event_sp;
+  while (listener_sp->GetEvent(event_sp, std::chrono::seconds(0))) {
+    bool pop_process_io_handler = true;
+    Process::HandleProcessStateChangedEvent(
+        event_sp, stream, SelectMostRelevantFrame, pop_process_io_handler);
+  }
 }

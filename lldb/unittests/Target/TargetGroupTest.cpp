@@ -37,6 +37,7 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <optional>
 #include <thread>
 
 using namespace lldb;
@@ -305,6 +306,23 @@ public:
     m_gpu_sp->DeliverStop(/*interrupted=*/true);
     event_thread.join();
     ASSERT_TRUE(is_hijacked);
+  }
+
+  static bool WaitForPublicState(GroupMemberProcess &process, StateType state) {
+    return WaitFor([&] { return process.GetPublicState() == state; });
+  }
+
+  /// Call \p resume until the group does not refuse it for an operation in
+  /// progress. The group resume of another thread is one for a moment after
+  /// its processes run.
+  static Status ResumeAfterOperation(llvm::function_ref<Status()> resume) {
+    Status error;
+    WaitFor([&] {
+      error = resume();
+      return !llvm::StringRef(error.AsCString())
+                  .starts_with("cannot resume while the target group is ");
+    });
+    return error;
   }
 
   DebuggerSP m_debugger_sp;
@@ -841,4 +859,89 @@ TEST_F(TargetGroupRunControlTest, FailedResumeStopsPeersAgain) {
   EXPECT_EQ(eStateStopped, m_cpu_sp->GetPublicState());
   EXPECT_EQ(eStateStopped, m_gpu_sp->GetPublicState());
   EXPECT_EQ("", GetWarning());
+}
+
+TEST_F(TargetGroupRunControlTest, SynchronousResumeReturnsAtTheGroupStop) {
+  // The accelerator stops while a synchronous resume waits for the CPU. The
+  // resuming thread delivers that stop, and stops the CPU for it.
+  Status error;
+  std::thread resume_thread(
+      [&] { error = m_cpu_sp->ResumeSynchronous(/*stream=*/nullptr); });
+  ASSERT_TRUE(WaitForPublicState(*m_cpu_sp, eStateRunning));
+  m_gpu_sp->DeliverStop();
+  ASSERT_TRUE(WaitForPublicState(*m_gpu_sp, eStateStopped));
+  m_cpu_sp->DeliverStop(/*interrupted=*/true);
+  resume_thread.join();
+
+  EXPECT_TRUE(error.Success()) << error.AsCString();
+  EXPECT_EQ(eStateStopped, m_cpu_sp->GetPublicState());
+  EXPECT_EQ(eStateStopped, m_gpu_sp->GetPublicState());
+  EXPECT_EQ("", GetWarning());
+  EXPECT_FALSE(IsHijacked(*m_cpu_sp));
+  EXPECT_FALSE(IsHijacked(*m_gpu_sp));
+}
+
+TEST_F(TargetGroupRunControlTest, SynchronousResumeFailsWhenTheStopTimesOut) {
+  // The accelerator stops, and the CPU that the resume waits for never
+  // answers the interrupt.
+  UseShortInterruptTimeout();
+  Status error;
+  std::thread resume_thread(
+      [&] { error = m_cpu_sp->ResumeSynchronous(/*stream=*/nullptr); });
+  ASSERT_TRUE(WaitForPublicState(*m_cpu_sp, eStateRunning));
+  m_gpu_sp->DeliverStop();
+  resume_thread.join();
+
+  EXPECT_STREQ("process not in stopped state after synchronous resume: running",
+               error.AsCString());
+  EXPECT_EQ("target #0 did not stop with its target group within 1 seconds",
+            GetWarning());
+  EXPECT_EQ(eStateStopped, m_gpu_sp->GetPublicState());
+  EXPECT_FALSE(IsHijacked(*m_cpu_sp));
+}
+
+TEST_F(TargetGroupRunControlTest, OneSynchronousResumeAtATime) {
+  // The accelerator fails to resume, so it is stopped while a synchronous
+  // resume waits for the CPU.
+  m_gpu_sp->AddPreResumeAction([](void *) { return false; }, nullptr);
+  Status error;
+  std::thread resume_thread(
+      [&] { error = m_cpu_sp->ResumeSynchronous(/*stream=*/nullptr); });
+  ASSERT_TRUE(WaitForPublicState(*m_cpu_sp, eStateRunning));
+
+  // The group is in that resume until the CPU stops.
+  Status refused = ResumeAfterOperation(
+      [&] { return m_gpu_sp->ResumeSynchronous(/*stream=*/nullptr); });
+  EXPECT_STREQ(
+      "cannot resume while the target group is stopping or resuming its "
+      "targets",
+      refused.AsCString());
+  EXPECT_EQ(1u, m_resume_log.size());
+
+  // A resume from a callback that the waiting thread runs, as a scripted
+  // stop hook can, is left to the process.
+  std::optional<Status> nested_status = Status::FromErrorString("not called");
+  m_cpu_sp->on_public_stop = [&] {
+    nested_status = TargetGroupWithRunControl::ResumeSynchronous(
+        *m_gpu_sp, /*stream=*/nullptr);
+  };
+  m_cpu_sp->DeliverStop();
+  resume_thread.join();
+  m_cpu_sp->on_public_stop = nullptr;
+  EXPECT_FALSE(nested_status.has_value());
+  EXPECT_TRUE(error.Success()) << error.AsCString();
+  EXPECT_TRUE(llvm::StringRef(GetWarning())
+                  .starts_with("failed to resume target #1 with its target "
+                               "group: "));
+
+  // Now the group resumes again.
+  std::thread second_resume_thread(
+      [&] { error = m_gpu_sp->ResumeSynchronous(/*stream=*/nullptr); });
+  ASSERT_TRUE(WaitForPublicState(*m_gpu_sp, eStateRunning));
+  m_gpu_sp->DeliverStop();
+  ASSERT_TRUE(WaitForPublicState(*m_gpu_sp, eStateStopped));
+  m_cpu_sp->DeliverStop(/*interrupted=*/true);
+  second_resume_thread.join();
+  EXPECT_TRUE(error.Success()) << error.AsCString();
+  EXPECT_EQ(3u, m_resume_log.size());
 }
