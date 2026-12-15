@@ -45,6 +45,13 @@ void ProcessMockGPU::ReportStop(ThreadMockGPU &thread, StopReason reason,
 Status ProcessMockGPU::Resume(const ResumeActionList &resume_actions) {
   std::lock_guard<std::recursive_mutex> guard(m_state_mutex);
 
+  // Lets a test make the first resume fail.
+  if (!m_resume_failed &&
+      llvm::sys::Process::GetEnv("LLDB_MOCK_GPU_FAIL_RESUME")) {
+    m_resume_failed = true;
+    return Status::FromErrorString("the mock GPU process does not resume");
+  }
+
   // An interrupt that the last run did not wait for does not stop this one.
   m_pending_interrupt.reset();
 

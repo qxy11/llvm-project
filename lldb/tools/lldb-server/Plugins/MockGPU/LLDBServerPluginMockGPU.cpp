@@ -34,7 +34,8 @@ enum {
   BreakpointIDResumeAndWaitForResume = 5,
   BreakpointIDWaitForStop = 6,
   BreakpointIDHaltNativeProcess = 7,
-  BreakpointIDStopGPUWhenRunning = 8
+  BreakpointIDStopGPUWhenRunning = 8,
+  BreakpointIDDyldStopGPUWhenRunning = 9
 };
 
 LLDBServerPluginMockGPU::LLDBServerPluginMockGPU(
@@ -272,6 +273,13 @@ LLDBServerPluginMockGPU::BreakpointWasHit(GPUPluginBreakpointHitArgs &args) {
                   GetGPUProcess()->StopWith(eStopReasonException, 0,
                                             "mock GPU exception");
                 });
+  } else if (bp_identifier == BreakpointIDDyldStopGPUWhenRunning) {
+    // Make the GPU stop to report new code objects once it runs, as a real
+    // GPU does when its driver loads code. The client loads the libraries and
+    // resumes the GPU without stopping publicly.
+    WhenRunning(
+        [this] { return GetGPUProcess(); },
+        [this] { GetGPUProcess()->StopWith(eStopReasonDynamicLoader); });
   }
 
   return response;
@@ -324,6 +332,12 @@ GPUActions LLDBServerPluginMockGPU::GetInitializeActions() {
     GPUBreakpointInfo bp;
     bp.identifier = BreakpointIDStopGPUWhenRunning;
     bp.name_info = {"a.out", "gpu_stop_when_running"};
+    init_actions.breakpoints.emplace_back(std::move(bp));
+  }
+  {
+    GPUBreakpointInfo bp;
+    bp.identifier = BreakpointIDDyldStopGPUWhenRunning;
+    bp.name_info = {"a.out", "gpu_dyld_stop_when_running"};
     init_actions.breakpoints.emplace_back(std::move(bp));
   }
   // Add some symbols to the GPU actions that should be delivered to the
